@@ -1,0 +1,636 @@
+"""
+TEKNOFEST 2026 - Sürü İHA Yarışması
+Görev: Pitch / Roll Manevrası (Section 5.1 - manevra_pitch_roll)
+
+Competition Rules (extracted verbatim):
+  - Pitch Maneuver: The swarm tilts around the pitch axis, keeping the swarm
+    CENTER POSITION FIXED, by a given angle collectively up or down.
+    Rear drones rise, front drone descends (for negative pitch = forward tilt).
+  - Roll Maneuver: The swarm tilts around the roll axis, keeping the swarm
+    CENTER POSITION FIXED, by a given angle collectively left or right.
+  - Angle values come from QR field (pitch_deg, roll_deg); examples: -10, -15, +10
+  - Maneuver only executes if aktif == true
+  - Swarm center must remain stationary throughout
+  - Minimum 3 UAVs required
+  - Collision avoidance must be ensured
+
+Architecture:
+  - 3 x PX4 SITL instances (x500 model)
+  - ROS2 Humble
+  - OffboardControlMode + TrajectorySetpoint (NED local frame)
+  - Per-drone VehicleLocalPosition feedback
+  - Rotation math: rigid-body rotation of relative offsets around swarm centroid
+
+Drone Namespacing (matches existing project):
+  Drone 1 (Leader): /fmu/in/...         sys_id=1
+  Drone 2 (Right) : /px4_1/fmu/in/...   sys_id=2
+  Drone 3 (Left)  : /px4_2/fmu/in/...   sys_id=3
+
+NED Frame Reminder:
+  +X = North, +Y = East, +Z = Down
+  Altitude = -Z  (negative Z is UP)
+"""
+
+import rclpy
+import threading
+import time
+import math
+import numpy as np
+from rclpy.node import Node
+from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy, HistoryPolicy
+
+from px4_msgs.msg import (
+    OffboardControlMode,
+    TrajectorySetpoint,
+    VehicleCommand,
+    VehicleLocalPosition,
+)
+
+# ---------------------------------------------------------------------------
+# Competition constants (from document Section 5.1 and Figure 4)
+# ---------------------------------------------------------------------------
+
+# Number of drones in swarm
+NUM_DRONES = 3
+
+# Inter-agent distance in formation (document example: 5m)
+FORMATION_SPACING_M = 5.0
+
+# Takeoff altitude in NED (document example: 15m → z = -15)
+TAKEOFF_ALT_NED = -15.0
+
+# Pitch angle used in this demonstration run (document example: -10°)
+# Negative = forward tilt (front drone descends, rear drones rise)
+# Positive = backward tilt
+DEMO_PITCH_DEG = -10.0
+
+# Roll angle used in this demonstration run (document example: +10°)
+# Positive = right side descends, left side rises
+# Negative = left side descends, right side rises
+DEMO_ROLL_DEG = 10.0
+
+# Duration to HOLD the tilted position (document: bekleme_suresi_s, example: 3s)
+HOLD_DURATION_S = 3.0
+
+# Stabilisation pause between manoeuvres (seconds)
+STABILISE_PAUSE_S = 5.0
+
+# Setpoint publish rate (Hz) — must be > 2 Hz to stay in offboard mode
+SETPOINT_RATE_HZ = 10.0
+
+# Tolerance to consider a drone "arrived" at its target (metres)
+ARRIVAL_TOL_M = 0.4
+
+# Timeout waiting for a drone to arrive (seconds)
+ARRIVAL_TIMEOUT_S = 30.0
+
+
+# ---------------------------------------------------------------------------
+# Helper: 3-D rotation matrices (right-hand rule, NED frame)
+# ---------------------------------------------------------------------------
+
+def rot_x(angle_deg: float) -> np.ndarray:
+    """Rotation about X-axis (North → roll axis in NED)."""
+    a = math.radians(angle_deg)
+    return np.array([
+        [1,          0,           0],
+        [0,  math.cos(a), -math.sin(a)],
+        [0,  math.sin(a),  math.cos(a)],
+    ])
+
+
+def rot_y(angle_deg: float) -> np.ndarray:
+    """Rotation about Y-axis (East → pitch axis in NED)."""
+    a = math.radians(angle_deg)
+    return np.array([
+        [ math.cos(a), 0, math.sin(a)],
+        [0,            1,           0],
+        [-math.sin(a), 0, math.cos(a)],
+    ])
+
+
+def apply_pitch_roll(
+    center: np.ndarray,
+    offsets: list[np.ndarray],
+    pitch_deg: float,
+    roll_deg: float,
+) -> list[np.ndarray]:
+    """
+    Rotate each drone's relative offset around the swarm centre.
+
+    Competition rule:
+      • Pitch: rotation about Y-axis (lateral/enlemesine eksen)
+      • Roll : rotation about X-axis (longitudinal/uzunlamasına eksen)
+      • Centre position is FIXED — only individual drone Z changes significantly
+        for horizontal formations.
+
+    Returns: list of new ABSOLUTE target positions (NED).
+    """
+    R = rot_y(pitch_deg) @ rot_x(roll_deg)   # pitch first, then roll
+    new_positions = []
+    for offset in offsets:
+        rotated_offset = R @ offset
+        new_positions.append(center + rotated_offset)
+    return new_positions
+
+
+# ---------------------------------------------------------------------------
+# Main Node
+# ---------------------------------------------------------------------------
+
+class PitchRollMissionNode(Node):
+
+    def __init__(self):
+        super().__init__('pitch_roll_mission')
+
+        # ------------------------------------------------------------------
+        # QoS profile (matches PX4 bridge requirements)
+        # ------------------------------------------------------------------
+        pub_qos = QoSProfile(
+    reliability=ReliabilityPolicy.BEST_EFFORT,
+    durability=DurabilityPolicy.TRANSIENT_LOCAL,
+    history=HistoryPolicy.KEEP_LAST,
+    depth=1,
+)
+
+sub_qos = QoSProfile(
+    reliability=ReliabilityPolicy.BEST_EFFORT,
+    durability=DurabilityPolicy.VOLATILE,
+    history=HistoryPolicy.KEEP_LAST,
+    depth=1,
+)qos = QoSProfile(
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+            history=HistoryPolicy.KEEP_LAST,
+            depth=1,
+        )
+
+        # ------------------------------------------------------------------
+        # Publishers  (one set per drone — same pattern as existing project)
+        # ------------------------------------------------------------------
+        self._occ_pubs = [
+            self.create_publisher(OffboardControlMode,
+                                  '/fmu/in/offboard_control_mode', qos),
+            self.create_publisher(OffboardControlMode,
+                                  '/px4_1/fmu/in/offboard_control_mode', qos),
+            self.create_publisher(OffboardControlMode,
+                                  '/px4_2/fmu/in/offboard_control_mode', qos),
+        ]
+        self._traj_pubs = [
+            self.create_publisher(TrajectorySetpoint,
+                                  '/fmu/in/trajectory_setpoint', qos),
+            self.create_publisher(TrajectorySetpoint,
+                                  '/px4_1/fmu/in/trajectory_setpoint', qos),
+            self.create_publisher(TrajectorySetpoint,
+                                  '/px4_2/fmu/in/trajectory_setpoint', qos),
+        ]
+        self._cmd_pubs = [
+            self.create_publisher(VehicleCommand,
+                                  '/fmu/in/vehicle_command', qos),
+            self.create_publisher(VehicleCommand,
+                                  '/px4_1/fmu/in/vehicle_command', qos),
+            self.create_publisher(VehicleCommand,
+                                  '/px4_2/fmu/in/vehicle_command', qos),
+        ]
+
+        # ------------------------------------------------------------------
+        # Subscribers — VehicleLocalPosition for each drone
+        # ------------------------------------------------------------------
+        self._local_pos = [None, None, None]   # [drone0, drone1, drone2]
+
+        self.create_subscription(
+            VehicleLocalPosition,
+            '/fmu/out/vehicle_local_position',
+            lambda msg, i=0: self._pos_cb(msg, i),
+            qos,
+        )
+        self.create_subscription(
+            VehicleLocalPosition,
+            '/px4_1/fmu/out/vehicle_local_position',
+            lambda msg, i=1: self._pos_cb(msg, i),
+            qos,
+        )
+        self.create_subscription(
+            VehicleLocalPosition,
+            '/px4_2/fmu/out/vehicle_local_position',
+            lambda msg, i=2: self._pos_cb(msg, i),
+            qos,
+        )
+
+        # ------------------------------------------------------------------
+        # Per-drone target setpoints (NED).  Timer publishes these at SETPOINT_RATE_HZ.
+        # Initialised to [0, 0, TAKEOFF_ALT_NED] so heartbeat is valid.
+        # ------------------------------------------------------------------
+        self._targets: list[np.ndarray] = [
+            np.array([0.0, 0.0, TAKEOFF_ALT_NED]) for _ in range(NUM_DRONES)
+        ]
+
+        # Lock to protect _targets from concurrent reads/writes
+        self._target_lock = threading.Lock()
+
+        # ------------------------------------------------------------------
+        # Heartbeat + setpoint timer
+        # ------------------------------------------------------------------
+        period = 1.0 / SETPOINT_RATE_HZ
+        self._timer = self.create_timer(period, self._timer_cb)
+
+        # ------------------------------------------------------------------
+        # Mission thread
+        # ------------------------------------------------------------------
+        self._mission_thread = threading.Thread(
+            target=self._run_mission, daemon=True
+        )
+        self._mission_thread.start()
+
+    # -----------------------------------------------------------------------
+    # Callbacks
+    # -----------------------------------------------------------------------
+
+    def _pos_cb(self, msg: VehicleLocalPosition, drone_idx: int):
+        self._local_pos[drone_idx] = msg
+
+    def _timer_cb(self):
+        """Publish offboard heartbeat + current setpoints for all drones."""
+        occ = OffboardControlMode()
+        occ.position = True
+        occ.velocity = False
+        occ.acceleration = False
+        occ.attitude = False
+        occ.body_rate = False
+
+        with self._target_lock:
+            targets = [t.copy() for t in self._targets]
+
+        for i in range(NUM_DRONES):
+            self._occ_pubs[i].publish(occ)
+
+            traj = TrajectorySetpoint()
+            traj.position = [float(targets[i][0]),
+                             float(targets[i][1]),
+                             float(targets[i][2])]
+            traj.yaw = 0.0          # heading north, consistent with existing project
+            self._traj_pubs[i].publish(traj)
+
+    # -----------------------------------------------------------------------
+    # Low-level command helpers (same pattern as existing project)
+    # -----------------------------------------------------------------------
+
+    def _send_cmd(self, drone_idx: int, command: int,
+                  param1: float = 0.0, param2: float = 0.0):
+        sys_id = drone_idx + 1          # sys_id: 1, 2, 3
+        msg = VehicleCommand()
+        msg.command = command
+        msg.param1 = param1
+        msg.param2 = param2
+        msg.target_system = sys_id
+        msg.target_component = 1
+        msg.source_system = 1
+        msg.source_component = 1
+        msg.from_external = True
+        self._cmd_pubs[drone_idx].publish(msg)
+
+    def _set_offboard_mode(self, drone_idx: int):
+        self._send_cmd(drone_idx,
+                       VehicleCommand.VEHICLE_CMD_DO_SET_MODE,
+                       1.0, 6.0)
+
+    def _arm(self, drone_idx: int):
+        self._send_cmd(drone_idx,
+                       VehicleCommand.VEHICLE_CMD_COMPONENT_ARM_DISARM,
+                       1.0)
+
+    def _land(self, drone_idx: int):
+        self._send_cmd(drone_idx,
+                       VehicleCommand.VEHICLE_CMD_NAV_LAND,
+                       0.0, 0.0)
+
+    # -----------------------------------------------------------------------
+    # Setpoint helpers
+    # -----------------------------------------------------------------------
+
+    def _set_target(self, drone_idx: int, pos: np.ndarray):
+        with self._target_lock:
+            self._targets[drone_idx] = pos.copy()
+
+    def _set_all_targets(self, positions: list[np.ndarray]):
+        with self._target_lock:
+            for i, p in enumerate(positions):
+                self._targets[i] = p.copy()
+
+    # -----------------------------------------------------------------------
+    # Wait helpers
+    # -----------------------------------------------------------------------
+
+    def _wait_for_positions(self):
+        """Block until all drones have published at least one local position."""
+        self.get_logger().info('Waiting for all drone local positions...')
+        while True:
+            if all(p is not None for p in self._local_pos):
+                self.get_logger().info('All drone positions received.')
+                return
+            time.sleep(0.2)
+
+    def _get_pos(self, drone_idx: int) -> np.ndarray:
+        p = self._local_pos[drone_idx]
+        return np.array([p.x, p.y, p.z])
+
+    def _wait_arrival(self, drone_idx: int,
+                      target: np.ndarray,
+                      tol: float = ARRIVAL_TOL_M,
+                      timeout: float = ARRIVAL_TIMEOUT_S) -> bool:
+        """
+        Wait until drone reaches target within tolerance.
+        Returns True on success, False on timeout.
+        """
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            if self._local_pos[drone_idx] is not None:
+                dist = float(np.linalg.norm(self._get_pos(drone_idx) - target))
+                if dist < tol:
+                    return True
+            time.sleep(0.1)
+        self.get_logger().warn(
+            f'Drone {drone_idx + 1} arrival timeout '
+            f'(target={target}, tol={tol}m)'
+        )
+        return False
+
+    def _wait_all_arrival(self, targets: list[np.ndarray],
+                          tol: float = ARRIVAL_TOL_M,
+                          timeout: float = ARRIVAL_TIMEOUT_S) -> bool:
+        """Wait until ALL drones reach their respective targets."""
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            arrived = all(
+                self._local_pos[i] is not None and
+                float(np.linalg.norm(self._get_pos(i) - targets[i])) < tol
+                for i in range(NUM_DRONES)
+            )
+            if arrived:
+                return True
+            time.sleep(0.1)
+        self.get_logger().warn('Not all drones arrived within timeout.')
+        return False
+
+    # -----------------------------------------------------------------------
+    # Formation geometry helpers
+    # -----------------------------------------------------------------------
+
+    def _compute_swarm_center(self) -> np.ndarray:
+        """Compute centroid of current drone positions."""
+        positions = [self._get_pos(i) for i in range(NUM_DRONES)]
+        return np.mean(positions, axis=0)
+
+    def _compute_offsets(self, center: np.ndarray) -> list[np.ndarray]:
+        """Return per-drone relative offset vectors from swarm center."""
+        return [self._get_pos(i) - center for i in range(NUM_DRONES)]
+
+    def _arrowhead_targets(self, reference_pos: np.ndarray) -> list[np.ndarray]:
+        """
+        Build arrowhead (okbaşı) formation positions around a reference point.
+
+        Layout (top-down, heading North):
+            D1 (leader, front-centre)
+            D2 (right-rear)
+            D3 (left-rear)
+
+        Spacing = FORMATION_SPACING_M (document example: 5m).
+        Z (altitude) is taken from reference_pos so the formation is level.
+        """
+        s = FORMATION_SPACING_M
+        z = reference_pos[2]
+        return [
+            np.array([reference_pos[0],           reference_pos[1],      z]),   # D1: centre
+            np.array([reference_pos[0] - s,        reference_pos[1] + s,  z]),   # D2: right-rear
+            np.array([reference_pos[0] - s,        reference_pos[1] - s,  z]),   # D3: left-rear
+        ]
+
+    # -----------------------------------------------------------------------
+    # Core manoeuvre: pitch / roll
+    # -----------------------------------------------------------------------
+
+    def _perform_pitch_roll(self,
+                            pitch_deg: float,
+                            roll_deg: float,
+                            hold_s: float = HOLD_DURATION_S):
+        """
+        Execute the pitch/roll manoeuvre as defined in Section 5.1.2.
+
+        Steps:
+          1. Snapshot current swarm centre and per-drone offsets.
+          2. Compute rotated target positions (centre stays fixed).
+          3. Send new setpoints to all drones simultaneously.
+          4. Wait for arrival.
+          5. Hold for hold_s seconds.
+          6. Return to pre-manoeuvre positions (restore offsets).
+        """
+        self.get_logger().info(
+            f'=== PITCH/ROLL MANEUVER START: pitch={pitch_deg}°, roll={roll_deg}° ==='
+        )
+
+        # ---- Snapshot ----
+        center = self._compute_swarm_center()
+        offsets = self._compute_offsets(center)
+
+        self.get_logger().info(
+            f'Swarm centre (NED): x={center[0]:.2f}, '
+            f'y={center[1]:.2f}, z={center[2]:.2f}'
+        )
+        for i, off in enumerate(offsets):
+            self.get_logger().info(
+                f'  D{i + 1} offset: '
+                f'dx={off[0]:.2f}, dy={off[1]:.2f}, dz={off[2]:.2f}'
+            )
+
+        # ---- Compute rotated positions ----
+        tilted_positions = apply_pitch_roll(center, offsets, pitch_deg, roll_deg)
+
+        for i, pos in enumerate(tilted_positions):
+            self.get_logger().info(
+                f'  D{i + 1} tilted target: '
+                f'x={pos[0]:.2f}, y={pos[1]:.2f}, z={pos[2]:.2f}'
+            )
+
+        # ---- Send setpoints simultaneously ----
+        self._set_all_targets(tilted_positions)
+        self.get_logger().info('Setpoints sent. Waiting for drones to reach tilted position...')
+
+        ok = self._wait_all_arrival(tilted_positions, tol=0.5, timeout=ARRIVAL_TIMEOUT_S)
+        if not ok:
+            self.get_logger().warn('Some drones did not reach tilted position. Continuing anyway.')
+
+        # ---- Hold ----
+        self.get_logger().info(f'Holding tilted position for {hold_s}s...')
+        time.sleep(hold_s)
+
+        # ---- Restore to pre-manoeuvre formation ----
+        self.get_logger().info('Restoring pre-manoeuvre positions...')
+        restored_positions = [center + off for off in offsets]
+        self._set_all_targets(restored_positions)
+
+        ok = self._wait_all_arrival(restored_positions, tol=0.5, timeout=ARRIVAL_TIMEOUT_S)
+        if not ok:
+            self.get_logger().warn('Some drones did not fully restore. Continuing.')
+
+        self.get_logger().info('=== PITCH/ROLL MANEUVER COMPLETE ===')
+
+    # -----------------------------------------------------------------------
+    # Mission sequence
+    # -----------------------------------------------------------------------
+
+    def _run_mission(self):
+        """
+        Full mission flow:
+          1. Let heartbeat establish (PX4 needs ~1s of offboard messages before arming)
+          2. Set offboard mode for all drones
+          3. Arm all drones
+          4. Takeoff (all drones ascend to TAKEOFF_ALT_NED)
+          5. Form arrowhead formation
+          6. Stabilise
+          7. Pitch manoeuvre (Section 5.1: manevra_pitch_roll)
+          8. Stabilise
+          9. Roll manoeuvre
+         10. Stabilise
+         11. Return to level arrowhead
+         12. Land all drones
+        """
+        self.get_logger().info('Mission thread started.')
+
+        # ------------------------------------------------------------------
+        # Step 0: Wait for heartbeat to be established
+        # ------------------------------------------------------------------
+        self.get_logger().info('Establishing offboard heartbeat (2s)...')
+        time.sleep(2.0)
+
+        # ------------------------------------------------------------------
+        # Step 1: Set offboard mode
+        # ------------------------------------------------------------------
+        self.get_logger().info('Setting OFFBOARD mode for all drones...')
+        for i in range(NUM_DRONES):
+            self._set_offboard_mode(i)
+        time.sleep(0.5)
+
+        # ------------------------------------------------------------------
+        # Step 2: Arm
+        # ------------------------------------------------------------------
+        self.get_logger().info('Arming all drones...')
+        for i in range(NUM_DRONES):
+            self._arm(i)
+        self.get_logger().info('Arm commands sent. Waiting for takeoff (15s)...')
+
+        # ------------------------------------------------------------------
+        # Step 3: Takeoff — all drones climb to TAKEOFF_ALT_NED
+        # The timer publishes [0,0,TAKEOFF_ALT_NED] by default, so drones
+        # will ascend immediately upon arming in offboard mode.
+        # ------------------------------------------------------------------
+        time.sleep(15.0)
+
+        # ------------------------------------------------------------------
+        # Step 4: Wait for local position feedback
+        # ------------------------------------------------------------------
+        self._wait_for_positions()
+
+        # ------------------------------------------------------------------
+        # Step 5: Form arrowhead formation
+        # ------------------------------------------------------------------
+        self.get_logger().info('Forming ARROWHEAD formation...')
+
+        # Use drone 1 (leader) current position as reference
+        leader_pos = self._get_pos(0)
+        arrowhead = self._arrowhead_targets(leader_pos)
+
+        self._set_all_targets(arrowhead)
+        ok = self._wait_all_arrival(arrowhead, tol=0.5, timeout=ARRIVAL_TIMEOUT_S)
+        if ok:
+            self.get_logger().info('Arrowhead formation achieved.')
+        else:
+            self.get_logger().warn('Could not fully achieve arrowhead. Proceeding.')
+
+        # ------------------------------------------------------------------
+        # Step 6: Stabilise
+        # ------------------------------------------------------------------
+        self.get_logger().info(f'Stabilising formation ({STABILISE_PAUSE_S}s)...')
+        time.sleep(STABILISE_PAUSE_S)
+
+        # ------------------------------------------------------------------
+        # Step 7: PITCH manoeuvre
+        # Document: Formasyonu pitch ekseni etrafında belirli bir açı ile eğim
+        # Example from document: pitch_deg = -10 (forward tilt)
+        # ------------------------------------------------------------------
+        self.get_logger().info(
+            f'Executing PITCH manoeuvre: pitch={DEMO_PITCH_DEG}°, roll=0°'
+        )
+        self._perform_pitch_roll(
+            pitch_deg=DEMO_PITCH_DEG,
+            roll_deg=0.0,
+            hold_s=HOLD_DURATION_S,
+        )
+
+        # ------------------------------------------------------------------
+        # Step 8: Stabilise between manoeuvres
+        # ------------------------------------------------------------------
+        self.get_logger().info(f'Stabilising between manoeuvres ({STABILISE_PAUSE_S}s)...')
+        time.sleep(STABILISE_PAUSE_S)
+
+        # ------------------------------------------------------------------
+        # Step 9: ROLL manoeuvre
+        # Document: Formasyonu roll ekseni etrafında belirli bir açı ile eğim
+        # Example from document: roll_deg = +10 (right side descends)
+        # ------------------------------------------------------------------
+        self.get_logger().info(
+            f'Executing ROLL manoeuvre: pitch=0°, roll={DEMO_ROLL_DEG}°'
+        )
+        self._perform_pitch_roll(
+            pitch_deg=0.0,
+            roll_deg=DEMO_ROLL_DEG,
+            hold_s=HOLD_DURATION_S,
+        )
+
+        # ------------------------------------------------------------------
+        # Step 10: Stabilise after roll
+        # ------------------------------------------------------------------
+        self.get_logger().info(f'Post-manoeuvre stabilisation ({STABILISE_PAUSE_S}s)...')
+        time.sleep(STABILISE_PAUSE_S)
+
+        # ------------------------------------------------------------------
+        # Step 11: Return to level arrowhead at cruise altitude
+        # ------------------------------------------------------------------
+        self.get_logger().info('Returning to level arrowhead formation...')
+        leader_pos_now = self._get_pos(0)
+        level_formation = self._arrowhead_targets(
+            np.array([leader_pos_now[0], leader_pos_now[1], TAKEOFF_ALT_NED])
+        )
+        self._set_all_targets(level_formation)
+        self._wait_all_arrival(level_formation, tol=0.5)
+
+        self.get_logger().info(f'Holding level formation ({STABILISE_PAUSE_S}s)...')
+        time.sleep(STABILISE_PAUSE_S)
+
+        # ------------------------------------------------------------------
+        # Step 12: Land all drones
+        # ------------------------------------------------------------------
+        self.get_logger().info('Landing all drones...')
+        for i in range(NUM_DRONES):
+            self._land(i)
+
+        self.get_logger().info('Land commands sent. Mission complete.')
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = PitchRollMissionNode()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        node.get_logger().info('Interrupted by user.')
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()

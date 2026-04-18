@@ -106,17 +106,17 @@ def generate_launch_description():
         ]
     ))
     
-    nodes.append(TimerAction(
-        period=25.0,
-        actions=[
-            Node(
-                package='drone_control',
-                executable='swarm_first_mission',
-                name='swarm_first_mission',
-                output='screen'
-            )
-        ]      
-    ))
+  #  nodes.append(TimerAction(
+      #  period=25.0,
+      #  actions=[
+        #    Node(
+       #         package='drone_control',
+      #          executable='swarm_first_mission',
+     #           name='swarm_first_mission',
+    #            output='screen'
+   #         )
+  #      ]      
+ #   ))
     
     for node in nodes:
         ld.add_action(node)

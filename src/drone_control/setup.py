@@ -29,6 +29,7 @@ setup(
     entry_points={
         'console_scripts': [
             'swarm_first_mission = drone_control.swarm_first_mission:main', 
+            'swarm_pitch_roll_mission = drone_control.swarm_pitch_roll_mission:main',
         ],
     },
 )
